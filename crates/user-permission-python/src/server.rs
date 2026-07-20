@@ -17,6 +17,9 @@ use crate::error::map_core_err;
     prefix = "".to_string(),
     webui = false,
     webui_prefix = "/ui".to_string(),
+    cookie_secure = false,
+    login_max_failures = 5u32,
+    login_lockout_secs = 300u64,
 ))]
 pub fn serve(
     py: Python<'_>,
@@ -27,6 +30,9 @@ pub fn serve(
     prefix: String,
     webui: bool,
     webui_prefix: String,
+    cookie_secure: bool,
+    login_max_failures: u32,
+    login_lockout_secs: u64,
 ) -> PyResult<Bound<'_, PyAny>> {
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let db = Database::open_local(PathBuf::from(&database), Some(PathBuf::from(&secret)))
@@ -38,6 +44,9 @@ pub fn serve(
             webui_enabled: webui,
             token_expires: Duration::from_secs(3600),
             webui_token_expires: Duration::from_secs(86_400),
+            cookie_secure,
+            login_max_failures,
+            login_lockout: Duration::from_secs(login_lockout_secs),
         };
         let app = build_app(db, config);
         let addr = format!("{host}:{port}");

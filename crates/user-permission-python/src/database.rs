@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use user_permission_core::Database;
+use user_permission_core::{Database, Principal};
 
 use std::time::Duration;
 
@@ -12,6 +12,50 @@ use crate::service_client::PyServiceClientManager;
 use crate::user::{PyUser, PyUserManager};
 
 pub(crate) type SharedDb = Arc<Mutex<Option<Database>>>;
+
+/// The authenticated caller behind a token: either a human user
+/// (`kind == "user"`, `user` populated) or a scoped service client
+/// (`kind == "service"`, `client_id`/`scopes` populated).
+#[pyclass(module = "user_permission", name = "Principal", get_all)]
+#[derive(Clone)]
+pub struct PyPrincipal {
+    pub kind: String,
+    pub user: Option<PyUser>,
+    pub client_id: Option<String>,
+    pub scopes: Option<Vec<String>>,
+}
+
+impl From<Principal> for PyPrincipal {
+    fn from(p: Principal) -> Self {
+        match p {
+            Principal::User(user) => Self {
+                kind: "user".to_string(),
+                user: Some(PyUser::from(user)),
+                client_id: None,
+                scopes: None,
+            },
+            Principal::Service { client_id, scopes } => Self {
+                kind: "service".to_string(),
+                user: None,
+                client_id: Some(client_id),
+                scopes: Some(scopes),
+            },
+        }
+    }
+}
+
+#[pymethods]
+impl PyPrincipal {
+    fn __repr__(&self) -> String {
+        format!(
+            "Principal(kind={:?}, user={:?}, client_id={:?}, scopes={:?})",
+            self.kind,
+            self.user.as_ref().map(|u| &u.id),
+            self.client_id,
+            self.scopes
+        )
+    }
+}
 
 #[pyclass(module = "user_permission", name = "Database", unsendable)]
 pub struct PyDatabase {
@@ -208,6 +252,31 @@ impl PyDatabase {
             Python::with_gil(|py| {
                 Ok(match user {
                     Some(u) => PyUser::from(u).into_py(py),
+                    None => py.None(),
+                })
+            })
+        })
+    }
+
+    #[pyo3(signature = (token))]
+    fn resolve_principal<'py>(
+        &self,
+        py: Python<'py>,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let Some(token) = token else {
+                return Python::with_gil(|py| Ok(py.None()));
+            };
+            let db = lock_db(&inner)?;
+            let principal = db
+                .resolve_principal(&token)
+                .await
+                .map_err(map_core_err)?;
+            Python::with_gil(|py| {
+                Ok(match principal {
+                    Some(p) => PyPrincipal::from(p).into_py(py),
                     None => py.None(),
                 })
             })

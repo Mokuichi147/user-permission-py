@@ -20,9 +20,12 @@ from typing import Any
 from . import _user_permission as _ext
 from ._user_permission import (
     ALL_SCOPES,
+    MAX_PASSWORD_LEN,
+    MIN_PASSWORD_LEN,
     SCOPE_GROUPS_READ,
     SCOPE_USERS_READ,
     Group,
+    Principal,
     ServiceClient,
     User,
     __version__,
@@ -31,11 +34,14 @@ from ._user_permission import (
 
 __all__ = [
     "ALL_SCOPES",
+    "MAX_PASSWORD_LEN",
+    "MIN_PASSWORD_LEN",
     "SCOPE_GROUPS_READ",
     "SCOPE_USERS_READ",
     "Database",
     "Group",
     "GroupManager",
+    "Principal",
     "ServiceClient",
     "ServiceClientManager",
     "User",
@@ -64,7 +70,7 @@ class UserManager:
     ) -> User:
         return await self._inner.create(username, password, display_name, token=token)
 
-    async def get_by_id(self, user_id: int, *, token: str | None = None) -> User | None:
+    async def get_by_id(self, user_id: str, *, token: str | None = None) -> User | None:
         return await self._inner.get_by_id(user_id, token=token)
 
     async def get_by_username(
@@ -77,7 +83,7 @@ class UserManager:
 
     async def update(
         self,
-        user_id: int,
+        user_id: str,
         *,
         username: str | None = None,
         password: str | None = None,
@@ -94,14 +100,17 @@ class UserManager:
             token=token,
         )
 
-    async def delete(self, user_id: int, *, token: str | None = None) -> bool:
+    async def delete(self, user_id: str, *, token: str | None = None) -> bool:
         return await self._inner.delete(user_id, token=token)
 
-    async def is_admin(self, user_id: int, *, token: str | None = None) -> bool:
+    async def revoke_tokens(self, user_id: str, *, token: str | None = None) -> bool:
+        return await self._inner.revoke_tokens(user_id, token=token)
+
+    async def is_admin(self, user_id: str, *, token: str | None = None) -> bool:
         return await self._inner.is_admin(user_id, token=token)
 
     async def set_admin(
-        self, user_id: int, is_admin: bool, *, token: str | None = None
+        self, user_id: str, is_admin: bool, *, token: str | None = None
     ) -> bool:
         return await self._inner.set_admin(user_id, is_admin, token=token)
 
@@ -161,12 +170,12 @@ class GroupManager:
         return await self._inner.delete(group_id, token=token)
 
     async def add_user(
-        self, group_id: int, user_id: int, *, token: str | None = None
+        self, group_id: int, user_id: str, *, token: str | None = None
     ) -> bool:
         return await self._inner.add_user(group_id, user_id, token=token)
 
     async def remove_user(
-        self, group_id: int, user_id: int, *, token: str | None = None
+        self, group_id: int, user_id: str, *, token: str | None = None
     ) -> bool:
         return await self._inner.remove_user(group_id, user_id, token=token)
 
@@ -176,7 +185,7 @@ class GroupManager:
         return await self._inner.get_members(group_id, token=token)
 
     async def get_user_groups(
-        self, user_id: int, *, token: str | None = None
+        self, user_id: str, *, token: str | None = None
     ) -> list[Group]:
         return await self._inner.get_user_groups(user_id, token=token)
 
@@ -272,6 +281,9 @@ class Database:
     async def verify_token_and_get_user(self, token: str | None) -> User | None:
         return await self._inner.verify_token_and_get_user(token)
 
+    async def resolve_principal(self, token: str | None) -> Principal | None:
+        return await self._inner.resolve_principal(token)
+
     async def bootstrap_admin_if_needed(
         self, username: str, password: str, display_name: str = ""
     ) -> User | None:
@@ -301,6 +313,9 @@ async def serve(
     prefix: str = "",
     webui: bool = False,
     webui_prefix: str = "/ui",
+    cookie_secure: bool = False,
+    login_max_failures: int = 5,
+    login_lockout_secs: int = 300,
 ) -> None:
     """Start the bundled axum HTTP server.
 
@@ -316,4 +331,7 @@ async def serve(
         prefix=prefix,
         webui=webui,
         webui_prefix=webui_prefix,
+        cookie_secure=cookie_secure,
+        login_max_failures=login_max_failures,
+        login_lockout_secs=login_lockout_secs,
     )

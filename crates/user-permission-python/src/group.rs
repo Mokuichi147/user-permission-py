@@ -1,6 +1,7 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use user_permission_core::{Group, GroupUpdate};
+use uuid::Uuid;
 
 use crate::database::SharedDb;
 use crate::error::map_core_err;
@@ -59,6 +60,11 @@ fn get_db(db: &SharedDb) -> PyResult<user_permission_core::Database> {
         .ok_or_else(|| {
             PyRuntimeError::new_err("Database is not connected. Call connect() first.")
         })
+}
+
+fn parse_user_id(user_id: &str) -> PyResult<Uuid> {
+    Uuid::parse_str(user_id)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("user_id must be a UUID string"))
 }
 
 #[pymethods]
@@ -231,9 +237,10 @@ impl PyGroupManager {
         &self,
         py: Python<'py>,
         group_id: i64,
-        user_id: i64,
+        user_id: String,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             db.groups()
@@ -248,9 +255,10 @@ impl PyGroupManager {
         &self,
         py: Python<'py>,
         group_id: i64,
-        user_id: i64,
+        user_id: String,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             db.groups()
@@ -288,9 +296,10 @@ impl PyGroupManager {
     fn get_user_groups<'py>(
         &self,
         py: Python<'py>,
-        user_id: i64,
+        user_id: String,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let groups = db

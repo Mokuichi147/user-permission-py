@@ -14,6 +14,7 @@ pub fn map_core_err(err: Error) -> PyErr {
             PyRuntimeError::new_err("Database is not connected. Call connect() first.")
         }
         Error::InvalidArgument(msg) => PyValueError::new_err(msg),
+        Error::WeakPassword(msg) => PyValueError::new_err(format!("weak password: {msg}")),
         other => PyRuntimeError::new_err(other.to_string()),
     }
 }

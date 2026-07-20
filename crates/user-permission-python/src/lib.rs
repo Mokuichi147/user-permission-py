@@ -19,6 +19,7 @@ mod user;
 fn _user_permission(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<database::PyDatabase>()?;
     m.add_class::<user::PyUser>()?;
+    m.add_class::<database::PyPrincipal>()?;
     m.add_class::<user::PyUserManager>()?;
     m.add_class::<group::PyGroup>()?;
     m.add_class::<group::PyGroupManager>()?;
@@ -31,6 +32,8 @@ fn _user_permission(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SCOPE_USERS_READ", user_permission_core::SCOPE_USERS_READ)?;
     m.add("SCOPE_GROUPS_READ", user_permission_core::SCOPE_GROUPS_READ)?;
     m.add("ALL_SCOPES", user_permission_core::ALL_SCOPES.to_vec())?;
+    m.add("MIN_PASSWORD_LEN", user_permission_core::MIN_PASSWORD_LEN)?;
+    m.add("MAX_PASSWORD_LEN", user_permission_core::MAX_PASSWORD_LEN)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
     Ok(())
