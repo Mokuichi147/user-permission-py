@@ -25,3 +25,4 @@ pyo3-async-runtimes = { version = "0.22", features = ["tokio-runtime"] }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 jsonwebtoken = { workspace = true }
+uuid = { workspace = true }

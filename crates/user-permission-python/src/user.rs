@@ -1,6 +1,7 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use user_permission_core::{User, UserUpdate};
+use uuid::Uuid;
 
 use crate::database::SharedDb;
 use crate::error::map_core_err;
@@ -8,7 +9,7 @@ use crate::error::map_core_err;
 #[pyclass(module = "user_permission", name = "User", get_all)]
 #[derive(Clone)]
 pub struct PyUser {
-    pub id: i64,
+    pub id: String,
     pub username: String,
     pub display_name: String,
     pub is_active: bool,
@@ -19,7 +20,7 @@ pub struct PyUser {
 impl From<User> for PyUser {
     fn from(u: User) -> Self {
         Self {
-            id: u.id,
+            id: u.id.to_string(),
             username: u.username,
             display_name: u.display_name,
             is_active: u.is_active,
@@ -60,6 +61,11 @@ fn get_db(db: &SharedDb) -> PyResult<user_permission_core::Database> {
         })
 }
 
+fn parse_user_id(user_id: &str) -> PyResult<Uuid> {
+    Uuid::parse_str(user_id)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("user_id must be a UUID string"))
+}
+
 #[pymethods]
 impl PyUserManager {
     #[pyo3(signature = (username, password, display_name="", *, token=None))]
@@ -87,9 +93,10 @@ impl PyUserManager {
     fn get_by_id<'py>(
         &self,
         py: Python<'py>,
-        user_id: i64,
+        user_id: String,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let user = db
@@ -156,13 +163,14 @@ impl PyUserManager {
     fn update<'py>(
         &self,
         py: Python<'py>,
-        user_id: i64,
+        user_id: String,
         username: Option<String>,
         password: Option<String>,
         display_name: Option<String>,
         is_active: Option<bool>,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let updated = db
@@ -192,9 +200,10 @@ impl PyUserManager {
     fn delete<'py>(
         &self,
         py: Python<'py>,
-        user_id: i64,
+        user_id: String,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             db.users()
@@ -205,12 +214,30 @@ impl PyUserManager {
     }
 
     #[pyo3(signature = (user_id, *, token=None))]
+    fn revoke_tokens<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            db.users()
+                .revoke_tokens(user_id, token.as_deref())
+                .await
+                .map_err(map_core_err)
+        })
+    }
+
+    #[pyo3(signature = (user_id, *, token=None))]
     fn is_admin<'py>(
         &self,
         py: Python<'py>,
-        user_id: i64,
+        user_id: String,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             db.users()
@@ -224,10 +251,11 @@ impl PyUserManager {
     fn set_admin<'py>(
         &self,
         py: Python<'py>,
-        user_id: i64,
+        user_id: String,
         is_admin: bool,
         token: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
         let db = get_db(&self.db)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             db.users()
