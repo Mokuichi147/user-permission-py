@@ -17,6 +17,7 @@ wheels/
 *.db-shm
 *.db-wal
 *.key
+*.bak
 
 # Rust build artefacts
 /target/
