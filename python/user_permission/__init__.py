@@ -13,6 +13,7 @@ moment the Rust method is called.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -22,9 +23,19 @@ from ._user_permission import (
     ALL_SCOPES,
     MAX_PASSWORD_LEN,
     MIN_PASSWORD_LEN,
+    PERM_ADMIN,
+    PERM_GROUPS_READ,
+    PERM_GROUPS_WRITE,
+    PERM_USERS_READ,
+    PERM_USERS_WRITE,
     SCOPE_GROUPS_READ,
     SCOPE_USERS_READ,
+    SYSTEM_PERMISSIONS,
+    Access,
+    App,
     Group,
+    Membership,
+    Permission,
     Principal,
     ServiceClient,
     User,
@@ -36,11 +47,22 @@ __all__ = [
     "ALL_SCOPES",
     "MAX_PASSWORD_LEN",
     "MIN_PASSWORD_LEN",
+    "PERM_ADMIN",
+    "PERM_GROUPS_READ",
+    "PERM_GROUPS_WRITE",
+    "PERM_USERS_READ",
+    "PERM_USERS_WRITE",
     "SCOPE_GROUPS_READ",
     "SCOPE_USERS_READ",
+    "SYSTEM_PERMISSIONS",
+    "Access",
+    "App",
+    "AppManager",
     "Database",
     "Group",
     "GroupManager",
+    "Membership",
+    "Permission",
     "Principal",
     "ServiceClient",
     "ServiceClientManager",
@@ -113,6 +135,12 @@ class UserManager:
         self, user_id: str, is_admin: bool, *, token: str | None = None
     ) -> bool:
         return await self._inner.set_admin(user_id, is_admin, token=token)
+
+    async def permissions(
+        self, user_id: str, *, token: str | None = None
+    ) -> list[str]:
+        """Effective permission names, with implied ones expanded."""
+        return await self._inner.permissions(user_id, token=token)
 
 
 class GroupManager:
@@ -189,6 +217,86 @@ class GroupManager:
     ) -> list[Group]:
         return await self._inner.get_user_groups(user_id, token=token)
 
+    async def list_memberships(
+        self, group_id: int, *, token: str | None = None
+    ) -> list[Membership]:
+        return await self._inner.list_memberships(group_id, token=token)
+
+    async def role_of(
+        self, group_id: int, user_id: str, *, token: str | None = None
+    ) -> str | None:
+        """``"member"``, ``"manager"``, or ``None`` if not in the group."""
+        return await self._inner.role_of(group_id, user_id, token=token)
+
+    async def set_role(
+        self, group_id: int, user_id: str, role: str, *, token: str | None = None
+    ) -> bool:
+        """Set a member's role to ``"member"`` or ``"manager"``."""
+        return await self._inner.set_role(group_id, user_id, role, token=token)
+
+    async def permissions(
+        self, group_id: int, *, token: str | None = None
+    ) -> list[str]:
+        """Permission names granted to the group (implied ones not expanded)."""
+        return await self._inner.permissions(group_id, token=token)
+
+    async def grant(
+        self, group_id: int, permission: str, *, token: str | None = None
+    ) -> None:
+        await self._inner.grant(group_id, permission, token=token)
+
+    async def revoke(
+        self, group_id: int, permission: str, *, token: str | None = None
+    ) -> bool:
+        return await self._inner.revoke(group_id, permission, token=token)
+
+
+class AppManager:
+    """Async wrapper around the Rust extension's ``AppManager``.
+
+    ``put`` and ``set_permissions`` are idempotent, so an app can call them on
+    every startup to register the permissions it defines.
+    """
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def put(
+        self, key: str, description: str = "", *, token: str | None = None
+    ) -> App:
+        return await self._inner.put(key, description, token=token)
+
+    async def get(self, key: str, *, token: str | None = None) -> App | None:
+        return await self._inner.get(key, token=token)
+
+    async def list_all(self, *, token: str | None = None) -> list[App]:
+        return await self._inner.list_all(token=token)
+
+    async def delete(self, key: str, *, token: str | None = None) -> bool:
+        """Delete the app together with its permissions and all their grants."""
+        return await self._inner.delete(key, token=token)
+
+    async def permissions(
+        self, key: str, *, token: str | None = None
+    ) -> list[Permission]:
+        return await self._inner.permissions(key, token=token)
+
+    async def set_permissions(
+        self,
+        key: str,
+        permissions: Iterable[Permission],
+        *,
+        token: str | None = None,
+    ) -> None:
+        """Replace the app's permissions.
+
+        Fails without changing anything if a permission missing from the new
+        list is still granted; revoke it first.
+        """
+        await self._inner.set_permissions(key, list(permissions), token=token)
+
 
 class ServiceClientManager:
     """Async wrapper around the Rust extension's ``ServiceClientManager``.
@@ -232,7 +340,7 @@ class ServiceClientManager:
 class Database:
     """Async user / group database with local SQLite or HTTP relay backend."""
 
-    __slots__ = ("_inner", "_users", "_groups", "_service_clients")
+    __slots__ = ("_inner", "_users", "_groups", "_apps", "_service_clients")
 
     def __init__(
         self,
@@ -243,6 +351,7 @@ class Database:
         self._inner = _ext.Database(backend, secret=secret)
         self._users = UserManager(self._inner.users)
         self._groups = GroupManager(self._inner.groups)
+        self._apps = AppManager(self._inner.apps)
         self._service_clients = ServiceClientManager(self._inner.service_clients)
 
     async def connect(self) -> None:
@@ -284,6 +393,22 @@ class Database:
     async def resolve_principal(self, token: str | None) -> Principal | None:
         return await self._inner.resolve_principal(token)
 
+    async def resolve_access(self, token: str | None) -> Access | None:
+        """Resolve a token to its owner and current permissions.
+
+        Raises when a relay server predates permissions, so that case is never
+        mistaken for "no permissions granted".
+        """
+        return await self._inner.resolve_access(token)
+
+    async def list_permissions(self, *, token: str | None = None) -> list[Permission]:
+        """Every grantable permission: system ones and those of registered apps."""
+        return await self._inner.list_permissions(token=token)
+
+    async def needs_admin_bootstrap(self) -> bool:
+        """Whether no active admin exists yet (always ``False`` for a relay)."""
+        return await self._inner.needs_admin_bootstrap()
+
     async def bootstrap_admin_if_needed(
         self, username: str, password: str, display_name: str = ""
     ) -> User | None:
@@ -298,6 +423,10 @@ class Database:
     @property
     def groups(self) -> GroupManager:
         return self._groups
+
+    @property
+    def apps(self) -> AppManager:
+        return self._apps
 
     @property
     def service_clients(self) -> ServiceClientManager:
@@ -316,12 +445,16 @@ async def serve(
     cookie_secure: bool = False,
     login_max_failures: int = 5,
     login_lockout_secs: int = 300,
+    allow_registration: bool = False,
 ) -> None:
     """Start the bundled axum HTTP server.
 
     Wrapping the extension's ``serve`` in a Python ``async def`` lets
     ``asyncio.run(serve(...))`` work — the inner awaitable is only built
     once we're inside the running loop.
+
+    ``allow_registration`` accepts unauthenticated sign-ups, but only once an
+    active administrator exists.
     """
     await _ext.serve(
         database=str(database),
@@ -334,4 +467,5 @@ async def serve(
         cookie_secure=cookie_secure,
         login_max_failures=login_max_failures,
         login_lockout_secs=login_lockout_secs,
+        allow_registration=allow_registration,
     )

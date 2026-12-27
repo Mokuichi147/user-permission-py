@@ -15,6 +15,7 @@ Rust 実装本体は別リポジトリに分離されました: **[mokuichi147/u
 インストール不要で、`uvx` から直接サーバーを起動できます。
 
 ```bash
+uvx user-permission create-admin --username admin   # 最初の管理者を作成（パスワードは対話入力）
 uvx user-permission serve --webui
 ```
 
@@ -47,7 +48,7 @@ from user_permission import Database
 async def main():
     # 初回実行時にシークレットキーを自動生成（以降はファイルから読み込み）
     async with Database("app.db", secret="secret.key") as db:
-        user = await db.users.create("alice", "password123")
+        user = await db.users.create("alice", "s3cret-pass")
         group = await db.groups.create("admins")
 
 asyncio.run(main())
@@ -56,8 +57,8 @@ asyncio.run(main())
 ### ユーザー管理
 
 ```python
-user = await db.users.create("alice", "password123", display_name="Alice")
-user = await db.users.get_by_id(1)
+user = await db.users.create("alice", "s3cret-pass", display_name="Alice")
+user = await db.users.get_by_id(user.id)
 user = await db.users.get_by_username("alice")
 users = await db.users.list_all()
 
@@ -72,9 +73,9 @@ await db.users.delete(user.id)
 ```python
 from datetime import timedelta
 
-token = await db.login("alice", "password123")
+token = await db.login("alice", "s3cret-pass")
 token = await db.login(
-    "alice", "password123", expires_delta=timedelta(hours=24)
+    "alice", "s3cret-pass", expires_delta=timedelta(hours=24)
 )
 
 # トークンを検証してユーザーを解決（無効・期限切れは None）
@@ -105,6 +106,55 @@ members = await db.groups.get_members(group.id)
 groups = await db.groups.get_user_groups(user.id)
 ```
 
+メンバーには `member` / `manager` の役割があります。`manager` はサーバー経由の操作で、
+自分のグループのメンバーを追加・削除できます。
+
+```python
+await db.groups.set_role(group.id, user.id, "manager")
+role = await db.groups.role_of(group.id, user.id)      # メンバーでなければ None
+for m in await db.groups.list_memberships(group.id):
+    print(m.user.username, m.role)
+```
+
+### 権限
+
+権限はグループに付与し、ユーザーは所属グループの権限をすべて合わせて持ちます。
+UserPermission 自身を管理する**システム権限**（`PERM_ADMIN` / `PERM_USERS_READ` / `PERM_USERS_WRITE` /
+`PERM_GROUPS_READ` / `PERM_GROUPS_WRITE`）と、アプリが自由に定義する**アプリ権限**（`<アプリ>/<名前>`）があります。
+
+```python
+from user_permission import PERM_USERS_READ, Permission
+
+# アプリと権限を登録（何度呼んでも同じ結果になるので、起動時に毎回呼べる）
+await db.apps.put("wiki", "社内 Wiki")
+await db.apps.set_permissions("wiki", [
+    Permission("wiki/page.view", "閲覧"),
+    Permission("wiki/page.edit", "編集"),
+])
+
+# グループに付与 / 剥奪
+await db.groups.grant(group.id, "wiki/page.edit")
+await db.groups.grant(group.id, PERM_USERS_READ)
+await db.groups.revoke(group.id, PERM_USERS_READ)
+
+# トークンの持ち主が権限を持つか判定
+access = await db.resolve_access(token)
+if access is None:
+    ...  # 401: トークンが無効
+elif access.can("wiki/page.edit"):
+    ...  # 許可
+else:
+    ...  # 403: 権限がない
+
+await db.users.permissions(user.id)   # ユーザーの有効な権限名
+await db.list_permissions()           # 付与できるすべての権限
+```
+
+`admin` はすべてのシステム権限を含みますが、アプリ権限は含みません。
+有効な管理者が 1 人もいなくなる操作（最後の管理者の削除・無効化・降格など）は `ValueError`（リレーでは `RuntimeError`）になります。
+
+> ローカル backend の各メソッドは、呼び出し元の権限を確認しません（組み込む側を信頼する設計です）。
+
 ### サーバー起動
 
 ```python
@@ -120,6 +170,8 @@ CLI からも起動できます。
 user-permission serve --host 0.0.0.0 --port 8001 --prefix /api --webui
 ```
 
+`serve` のオプション:
+
 | オプション | デフォルト | 説明 |
 |---|---|---|
 | `--host` | `127.0.0.1` | バインドアドレス |
@@ -129,6 +181,17 @@ user-permission serve --host 0.0.0.0 --port 8001 --prefix /api --webui
 | `--prefix` | (なし) | APIルートプレフィックス（例: `/api`） |
 | `--webui` | 無効 | Web管理画面を有効化 |
 | `--webui-prefix` | `/ui` | 管理画面のURLプレフィックス |
+| `--allow-registration` | 無効 | 認証なしのユーザー登録を受け付ける（管理者がいない間は有効にしても拒否） |
+
+最初の管理者は `create-admin` で作成します。
+
+```bash
+user-permission create-admin --username admin --database user_permission.db
+```
+
+有効な管理者がまだいないときだけ成功します。標準入力が端末でない場合は 1 行をパスワードとして読みます。
+指定したユーザーが既に存在する場合は、パスワードを変えずに管理者へ昇格します。
+`--database` は `serve` と同じ値を指定してください。
 
 ### リレー（中継）
 
@@ -142,7 +205,7 @@ db = Database("app.db", secret="secret.key")
 
 # URL → リモートサーバーへ HTTP 中継
 async with Database("http://localhost:8001") as db:
-    token = await db.login("alice", "password123")
+    token = await db.login("alice", "s3cret-pass")
     users = await db.users.list_all()
 ```
 
@@ -163,7 +226,8 @@ async def authenticate(db: Database, username: str, password: str):
 ### サービスクライアント認証（client-credentials）
 
 サービス間連携向けに、平文パスワードを持たずに**読み取り専用**のスコープ付きトークンを発行できます。
-クライアントには `users:read` / `groups:read` のスコープのみ付与でき、書き込みや管理操作はできません。
+クライアントには `users:read` / `groups:read` と登録済みのアプリ権限のみ付与でき、書き込みや管理操作はできません。
+クライアントを削除すると、発行済みのトークンも直ちに無効になります。
 
 ```python
 from user_permission import Database, SCOPE_USERS_READ
@@ -189,12 +253,22 @@ async with Database("http://localhost:8001") as relay:
 user = await db.verify_token_and_get_user(token)
 
 # 管理者が不在なら作成して昇格（リレーでは no-op）
-await db.bootstrap_admin_if_needed("admin", "password123")
+await db.bootstrap_admin_if_needed("admin", "s3cret-pass")
 ```
 
-## REST API・管理者ロール・スキーマ
+## 以前のバージョンからの移行（Rust コア 0.6）
 
-REST エンドポイント仕様、`groups.is_admin` による管理者ロールの扱い、データベーススキーマは
+- 既存の DB は起動時に自動で移行され、実行前に `<db>.pre-permissions.bak` へバックアップされます。
+  以前のバージョンに戻す場合は、必ずこのバックアップを使ってください
+- サーバーへの認証なしのユーザー登録は、既定で無効になりました（`allow_registration=True` / `--allow-registration` で有効化）
+- JWT の `is_admin` クレームは廃止されました。`db.resolve_access(token)` を使ってください
+- リレー経由の削除などが権限不足で失敗した場合、`False` ではなく例外になります
+- リレー先への HTTPS 接続には TLS 1.3 が必要です
+- リレー先が以前のバージョンの場合、`resolve_access` は例外になります。サーバーを先に更新してください
+
+## REST API・権限モデル・スキーマ
+
+REST エンドポイント仕様、各操作に必要な権限、データベーススキーマは
 [Rust リポジトリの README](https://github.com/mokuichi147/user-permission#readme) を参照してください。
 
 ## 開発

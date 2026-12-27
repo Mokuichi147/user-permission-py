@@ -2,10 +2,11 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use user_permission_core::{Database, Principal};
+use user_permission_core::{Access, Database, Principal, PERM_ADMIN};
 
 use std::time::Duration;
 
+use crate::app::{PyAppManager, PyPermission};
 use crate::error::map_core_err;
 use crate::group::PyGroupManager;
 use crate::service_client::PyServiceClientManager;
@@ -53,6 +54,50 @@ impl PyPrincipal {
             self.user.as_ref().map(|u| &u.id),
             self.client_id,
             self.scopes
+        )
+    }
+}
+
+/// トークンの持ち主と、解決した時点で持っている権限 (含意を展開済み)。
+#[pyclass(module = "user_permission", name = "Access", get_all)]
+#[derive(Clone)]
+pub struct PyAccess {
+    pub principal: PyPrincipal,
+    pub permissions: Vec<String>,
+}
+
+impl From<Access> for PyAccess {
+    fn from(a: Access) -> Self {
+        Self {
+            principal: PyPrincipal::from(a.principal),
+            permissions: a.permissions.iter().map(str::to_string).collect(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyAccess {
+    /// `permission` を持っているか。
+    fn can(&self, permission: &str) -> bool {
+        self.permissions.iter().any(|p| p == permission)
+    }
+
+    #[getter]
+    fn is_admin(&self) -> bool {
+        self.can(PERM_ADMIN)
+    }
+
+    /// 人間のユーザーならその ID。サービスクライアントなら `None`。
+    #[getter]
+    fn user_id(&self) -> Option<String> {
+        self.principal.user.as_ref().map(|u| u.id.clone())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Access(principal={}, permissions={:?})",
+            self.principal.__repr__(),
+            self.permissions
         )
     }
 }
@@ -179,6 +224,11 @@ impl PyDatabase {
     }
 
     #[getter]
+    fn apps(&self) -> PyAppManager {
+        PyAppManager::new(self.inner.clone())
+    }
+
+    #[getter]
     fn service_clients(&self) -> PyServiceClientManager {
         PyServiceClientManager::new(self.inner.clone())
     }
@@ -280,6 +330,61 @@ impl PyDatabase {
                     None => py.None(),
                 })
             })
+        })
+    }
+
+    #[pyo3(signature = (token))]
+    fn resolve_access<'py>(
+        &self,
+        py: Python<'py>,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let Some(token) = token else {
+                return Python::with_gil(|py| Ok(py.None()));
+            };
+            let db = lock_db(&inner)?;
+            let access = db.resolve_access(&token).await.map_err(map_core_err)?;
+            Python::with_gil(|py| {
+                Ok(match access {
+                    Some(a) => PyAccess::from(a).into_py(py),
+                    None => py.None(),
+                })
+            })
+        })
+    }
+
+    /// 付与できるすべての権限 (システム権限と、登録済みアプリの権限)。
+    #[pyo3(signature = (*, token=None))]
+    fn list_permissions<'py>(
+        &self,
+        py: Python<'py>,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let db = lock_db(&inner)?;
+            let permissions = db
+                .list_permissions(token.as_deref())
+                .await
+                .map_err(map_core_err)?;
+            Python::with_gil(|py| {
+                Ok(permissions
+                    .into_iter()
+                    .map(PyPermission::from)
+                    .collect::<Vec<_>>()
+                    .into_py(py))
+            })
+        })
+    }
+
+    /// 有効な管理者がまだ 1 人もいないか (リレーでは常に `False`)。
+    fn needs_admin_bootstrap<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let db = lock_db(&inner)?;
+            db.needs_admin_bootstrap().await.map_err(map_core_err)
         })
     }
 

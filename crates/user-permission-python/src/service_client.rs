@@ -43,7 +43,8 @@ impl PyServiceClient {
     }
 }
 
-/// Reject any scope not part of the read-only scope set (mirrors
+/// Reject any scope that is neither a read-only system scope nor an app
+/// permission name such as `wiki/page.edit` (mirrors
 /// `user_permission_core::validate_scopes`). Raises `ValueError` on an
 /// unknown scope.
 #[pyfunction]

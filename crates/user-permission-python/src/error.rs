@@ -15,6 +15,7 @@ pub fn map_core_err(err: Error) -> PyErr {
         }
         Error::InvalidArgument(msg) => PyValueError::new_err(msg),
         Error::WeakPassword(msg) => PyValueError::new_err(format!("weak password: {msg}")),
+        Error::LastAdmin => PyValueError::new_err(err.to_string()),
         other => PyRuntimeError::new_err(other.to_string()),
     }
 }

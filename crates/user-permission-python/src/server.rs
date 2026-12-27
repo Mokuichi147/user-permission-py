@@ -20,6 +20,7 @@ use crate::error::map_core_err;
     cookie_secure = false,
     login_max_failures = 5u32,
     login_lockout_secs = 300u64,
+    allow_registration = false,
 ))]
 pub fn serve(
     py: Python<'_>,
@@ -33,6 +34,7 @@ pub fn serve(
     cookie_secure: bool,
     login_max_failures: u32,
     login_lockout_secs: u64,
+    allow_registration: bool,
 ) -> PyResult<Bound<'_, PyAny>> {
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let db = Database::open_local(PathBuf::from(&database), Some(PathBuf::from(&secret)))
@@ -47,6 +49,7 @@ pub fn serve(
             cookie_secure,
             login_max_failures,
             login_lockout: Duration::from_secs(login_lockout_secs),
+            allow_registration,
         };
         let app = build_app(db, config);
         let addr = format!("{host}:{port}");

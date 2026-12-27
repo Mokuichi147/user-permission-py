@@ -1,6 +1,6 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use user_permission_core::{Group, GroupUpdate};
+use user_permission_core::{Group, GroupRole, GroupUpdate, Membership};
 use uuid::Uuid;
 
 use crate::database::SharedDb;
@@ -38,6 +38,43 @@ impl PyGroup {
             "Group(id={}, name={:?}, is_admin={})",
             self.id, self.name, self.is_admin
         )
+    }
+}
+
+/// グループのメンバーとその役割 (`"member"` または `"manager"`)。
+#[pyclass(module = "user_permission", name = "Membership", get_all)]
+#[derive(Clone)]
+pub struct PyMembership {
+    pub user: PyUser,
+    pub role: String,
+}
+
+impl From<Membership> for PyMembership {
+    fn from(m: Membership) -> Self {
+        Self {
+            user: PyUser::from(m.user),
+            role: m.role.as_str().to_string(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyMembership {
+    fn __repr__(&self) -> String {
+        format!(
+            "Membership(user={:?}, role={:?})",
+            self.user.username, self.role
+        )
+    }
+}
+
+fn parse_role(role: &str) -> PyResult<GroupRole> {
+    match role {
+        "member" => Ok(GroupRole::Member),
+        "manager" => Ok(GroupRole::Manager),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(
+            "role must be \"member\" or \"manager\"",
+        )),
     }
 }
 
@@ -314,6 +351,126 @@ impl PyGroupManager {
                     .collect::<Vec<_>>()
                     .into_py(py))
             })
+        })
+    }
+
+    /// メンバーを役割つきで返す。
+    #[pyo3(signature = (group_id, *, token=None))]
+    fn list_memberships<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: i64,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = db
+                .groups()
+                .list_memberships(group_id, token.as_deref())
+                .await
+                .map_err(map_core_err)?;
+            Python::with_gil(|py| {
+                Ok(items
+                    .into_iter()
+                    .map(PyMembership::from)
+                    .collect::<Vec<_>>()
+                    .into_py(py))
+            })
+        })
+    }
+
+    /// グループ内での役割。メンバーでなければ `None`。
+    #[pyo3(signature = (group_id, user_id, *, token=None))]
+    fn role_of<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: i64,
+        user_id: String,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let role = db
+                .groups()
+                .role_of(group_id, user_id, token.as_deref())
+                .await
+                .map_err(map_core_err)?;
+            Ok(role.map(|r| r.as_str().to_string()))
+        })
+    }
+
+    /// メンバーの役割を変更する。メンバーでなければ `False`。
+    #[pyo3(signature = (group_id, user_id, role, *, token=None))]
+    fn set_role<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: i64,
+        user_id: String,
+        role: String,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
+        let role = parse_role(&role)?;
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            db.groups()
+                .set_role(group_id, user_id, role, token.as_deref())
+                .await
+                .map_err(map_core_err)
+        })
+    }
+
+    /// グループに付与されている権限名 (含意は展開しない)。
+    #[pyo3(signature = (group_id, *, token=None))]
+    fn permissions<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: i64,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            db.groups()
+                .permissions(group_id, token.as_deref())
+                .await
+                .map_err(map_core_err)
+        })
+    }
+
+    /// グループに権限を付与する。付与済みなら何もしない。
+    #[pyo3(signature = (group_id, permission, *, token=None))]
+    fn grant<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: i64,
+        permission: String,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            db.groups()
+                .grant(group_id, &permission, token.as_deref())
+                .await
+                .map_err(map_core_err)
+        })
+    }
+
+    /// グループから権限を剥奪する。付与されていなければ `False`。
+    #[pyo3(signature = (group_id, permission, *, token=None))]
+    fn revoke<'py>(
+        &self,
+        py: Python<'py>,
+        group_id: i64,
+        permission: String,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            db.groups()
+                .revoke(group_id, &permission, token.as_deref())
+                .await
+                .map_err(map_core_err)
         })
     }
 }

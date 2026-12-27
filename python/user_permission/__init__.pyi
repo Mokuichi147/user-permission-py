@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,12 @@ __version__: str
 SCOPE_USERS_READ: str
 SCOPE_GROUPS_READ: str
 ALL_SCOPES: list[str]
+PERM_ADMIN: str
+PERM_GROUPS_READ: str
+PERM_GROUPS_WRITE: str
+PERM_USERS_READ: str
+PERM_USERS_WRITE: str
+SYSTEM_PERMISSIONS: list[str]
 MIN_PASSWORD_LEN: int
 MAX_PASSWORD_LEN: int
 
@@ -32,6 +39,32 @@ class Principal:
     client_id: str | None
     scopes: list[str] | None
 
+class Access:
+    principal: Principal
+    permissions: list[str]
+    @property
+    def is_admin(self) -> bool: ...
+    @property
+    def user_id(self) -> str | None: ...
+    def can(self, permission: str) -> bool: ...
+
+class Membership:
+    user: User
+    role: str
+
+class App:
+    key: str
+    description: str
+    created_at: str
+    updated_at: str
+
+class Permission:
+    def __init__(self, name: str, description: str = "") -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def description(self) -> str: ...
+
 class UserManager:
     async def create(
         self, username: str, password: str, display_name: str = ""
@@ -52,6 +85,9 @@ class UserManager:
     async def revoke_tokens(self, user_id: str) -> bool: ...
     async def is_admin(self, user_id: str) -> bool: ...
     async def set_admin(self, user_id: str, is_admin: bool) -> bool: ...
+    async def permissions(
+        self, user_id: str, *, token: str | None = None
+    ) -> list[str]: ...
 
 class GroupManager:
     async def create(
@@ -78,6 +114,42 @@ class GroupManager:
     async def remove_user(self, group_id: int, user_id: str) -> bool: ...
     async def get_members(self, group_id: int) -> list[User]: ...
     async def get_user_groups(self, user_id: str) -> list[Group]: ...
+    async def list_memberships(
+        self, group_id: int, *, token: str | None = None
+    ) -> list[Membership]: ...
+    async def role_of(
+        self, group_id: int, user_id: str, *, token: str | None = None
+    ) -> str | None: ...
+    async def set_role(
+        self, group_id: int, user_id: str, role: str, *, token: str | None = None
+    ) -> bool: ...
+    async def permissions(
+        self, group_id: int, *, token: str | None = None
+    ) -> list[str]: ...
+    async def grant(
+        self, group_id: int, permission: str, *, token: str | None = None
+    ) -> None: ...
+    async def revoke(
+        self, group_id: int, permission: str, *, token: str | None = None
+    ) -> bool: ...
+
+class AppManager:
+    async def put(
+        self, key: str, description: str = "", *, token: str | None = None
+    ) -> App: ...
+    async def get(self, key: str, *, token: str | None = None) -> App | None: ...
+    async def list_all(self, *, token: str | None = None) -> list[App]: ...
+    async def delete(self, key: str, *, token: str | None = None) -> bool: ...
+    async def permissions(
+        self, key: str, *, token: str | None = None
+    ) -> list[Permission]: ...
+    async def set_permissions(
+        self,
+        key: str,
+        permissions: Iterable[Permission],
+        *,
+        token: str | None = None,
+    ) -> None: ...
 
 class ServiceClient:
     id: int
@@ -127,6 +199,11 @@ class Database:
     ) -> str | None: ...
     async def verify_token_and_get_user(self, token: str | None) -> User | None: ...
     async def resolve_principal(self, token: str | None) -> Principal | None: ...
+    async def resolve_access(self, token: str | None) -> Access | None: ...
+    async def list_permissions(
+        self, *, token: str | None = None
+    ) -> list[Permission]: ...
+    async def needs_admin_bootstrap(self) -> bool: ...
     async def bootstrap_admin_if_needed(
         self, username: str, password: str, display_name: str = ""
     ) -> User | None: ...
@@ -134,6 +211,8 @@ class Database:
     def users(self) -> UserManager: ...
     @property
     def groups(self) -> GroupManager: ...
+    @property
+    def apps(self) -> AppManager: ...
     @property
     def service_clients(self) -> ServiceClientManager: ...
 
@@ -150,4 +229,5 @@ async def serve(
     cookie_secure: bool = False,
     login_max_failures: int = 5,
     login_lockout_secs: int = 300,
+    allow_registration: bool = False,
 ) -> None: ...

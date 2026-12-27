@@ -265,4 +265,23 @@ impl PyUserManager {
         })
     }
 
+    /// 所属グループを通じて持つ権限 (含意を展開済み) を名前順で返す。
+    #[pyo3(signature = (user_id, *, token=None))]
+    fn permissions<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let user_id = parse_user_id(&user_id)?;
+        let db = get_db(&self.db)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let permissions = db
+                .users()
+                .permissions(user_id, token.as_deref())
+                .await
+                .map_err(map_core_err)?;
+            Ok(permissions.iter().map(str::to_string).collect::<Vec<_>>())
+        })
+    }
 }
