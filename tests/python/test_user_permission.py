@@ -6,14 +6,18 @@ Run with:
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
+import subprocess
+import sys
 import tempfile
 from datetime import timedelta
 
 import pytest
 
 import user_permission
-from user_permission import Database
+from user_permission import Database, Permission
 
 
 @pytest.fixture
@@ -51,8 +55,31 @@ async def test_user_crud_round_trip(db_paths):
         updated = await db.users.update(alice.id, display_name="Alice Smith")
         assert updated.display_name == "Alice Smith"
 
-        assert await db.users.delete(alice.id) is True
-        assert await db.users.get_by_id(alice.id) is None
+        bob = await db.users.create("bob", "testpass1", "Bob")
+        assert await db.users.delete(bob.id) is True
+        assert await db.users.get_by_id(bob.id) is None
+
+
+@pytest.mark.asyncio
+async def test_last_admin_is_protected(db_paths):
+    """有効な管理者がいなくなる操作は拒否され、何も変わらない (v0.6.0)。"""
+    db_path, secret = db_paths
+    async with Database(db_path, secret=secret) as db:
+        alice = await db.users.create("alice", "testpass1", "Alice")  # 唯一の admin
+        for op in (
+            lambda: db.users.delete(alice.id),
+            lambda: db.users.update(alice.id, is_active=False),
+            lambda: db.users.set_admin(alice.id, False),
+        ):
+            with pytest.raises(ValueError, match="no active administrator"):
+                await op()
+        assert await db.users.is_admin(alice.id) is True
+
+        # ほかに管理者がいれば降格できる。
+        bob = await db.users.create("bob", "testpass1", "Bob")
+        await db.users.set_admin(bob.id, True)
+        await db.users.set_admin(alice.id, False)
+        assert await db.users.is_admin(alice.id) is False
 
 
 @pytest.mark.asyncio
@@ -494,3 +521,210 @@ async def test_relay_get_by_username(db_paths):
         except (asyncio.CancelledError, BaseException):
             pass
         await server_db.close()
+
+
+# --- 権限モデル (v0.6.0) ---
+
+
+@contextlib.asynccontextmanager
+async def running_server(db_path, secret, port, **options):
+    task = asyncio.create_task(
+        user_permission.serve(database=db_path, secret=secret, port=port, **options)
+    )
+    await asyncio.sleep(0.5)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_system_permissions(db_paths):
+    db_path, secret = db_paths
+    async with Database(db_path, secret=secret) as db:
+        alice = await db.users.create("alice", "testpass1")  # admin
+        bob = await db.users.create("bob", "testpass1")
+        assert await db.users.permissions(alice.id) == sorted(
+            user_permission.SYSTEM_PERMISSIONS
+        )
+        assert await db.users.permissions(bob.id) == []
+
+        helpdesk = await db.groups.create("helpdesk")
+        await db.groups.add_user(helpdesk.id, bob.id)
+        await db.groups.grant(helpdesk.id, user_permission.PERM_USERS_WRITE)
+
+        # グループ側は付与そのもの、ユーザー側は含意を展開した結果。
+        assert await db.groups.permissions(helpdesk.id) == ["users:write"]
+        assert await db.users.permissions(bob.id) == ["users:read", "users:write"]
+
+        with pytest.raises(ValueError):
+            await db.groups.grant(helpdesk.id, "users:typo")
+        with pytest.raises(RuntimeError):
+            await db.groups.grant(9999, user_permission.PERM_USERS_READ)
+
+        assert await db.groups.revoke(helpdesk.id, "users:write") is True
+        assert await db.groups.revoke(helpdesk.id, "users:write") is False
+        assert await db.users.permissions(bob.id) == []
+
+
+@pytest.mark.asyncio
+async def test_group_roles(db_paths):
+    db_path, secret = db_paths
+    async with Database(db_path, secret=secret) as db:
+        alice = await db.users.create("alice", "testpass1")
+        bob = await db.users.create("bob", "testpass1")
+        team = await db.groups.create("team")
+        await db.groups.add_user(team.id, alice.id)
+
+        assert await db.groups.role_of(team.id, alice.id) == "member"
+        assert await db.groups.role_of(team.id, bob.id) is None
+        assert await db.groups.set_role(team.id, alice.id, "manager") is True
+        assert await db.groups.set_role(team.id, bob.id, "manager") is False
+        with pytest.raises(ValueError):
+            await db.groups.set_role(team.id, alice.id, "owner")
+
+        [membership] = await db.groups.list_memberships(team.id)
+        assert (membership.user.username, membership.role) == ("alice", "manager")
+
+
+@pytest.mark.asyncio
+async def test_app_permissions(db_paths):
+    db_path, secret = db_paths
+    view = Permission("wiki/page.view", "閲覧")
+    edit = Permission("wiki/page.edit", "編集")
+    async with Database(db_path, secret=secret) as db:
+        with pytest.raises(RuntimeError):
+            await db.apps.set_permissions("wiki", [view])  # 未登録のアプリ
+
+        app = await db.apps.put("wiki", "社内 Wiki")
+        assert (app.key, app.description) == ("wiki", "社内 Wiki")
+        assert (await db.apps.get("wiki")).key == "wiki"
+        assert await db.apps.get("blog") is None
+        assert [a.key for a in await db.apps.list_all()] == ["wiki"]
+
+        await db.apps.set_permissions("wiki", [view, edit])
+        assert await db.apps.permissions("wiki") == [edit, view]
+        assert view in await db.list_permissions()
+        with pytest.raises(ValueError):
+            await db.apps.set_permissions("wiki", [Permission("blog/x")])
+
+        # 付与中の権限を一覧から外そうとすると失敗する。
+        editors = await db.groups.create("editors")
+        await db.groups.grant(editors.id, edit.name)
+        with pytest.raises(ValueError):
+            await db.apps.set_permissions("wiki", [view])
+
+        # サービスクライアントには登録済みのアプリ権限も与えられる。
+        client, plaintext = await db.service_clients.create("bot", [edit.name])
+        access = await db.resolve_access(
+            await db.login_service(client.client_id, plaintext)
+        )
+        assert access.can(edit.name)
+        assert access.user_id is None
+        assert access.principal.client_id == client.client_id
+
+        assert await db.apps.delete("wiki") is True
+        assert await db.apps.delete("wiki") is False
+        assert await db.groups.permissions(editors.id) == []
+
+
+@pytest.mark.asyncio
+async def test_deleted_service_client_token_is_rejected(db_paths):
+    db_path, secret = db_paths
+    async with Database(db_path, secret=secret) as db:
+        client, plaintext = await db.service_clients.create(
+            "reader", [user_permission.SCOPE_USERS_READ]
+        )
+        token = await db.login_service(client.client_id, plaintext)
+        assert await db.resolve_principal(token) is not None
+        await db.service_clients.delete(client.id)
+        assert await db.resolve_principal(token) is None
+
+
+@pytest.mark.asyncio
+async def test_permissions_same_on_local_and_relay(db_paths):
+    """登録・付与・判定が local / relay で同じ呼び出し・同じ結果になる。"""
+    db_path, secret = db_paths
+    async with Database(db_path, secret=secret) as local:
+        await local.users.create("admin", "testpass1")
+        bob = await local.users.create("bob", "testpass1")
+        async with running_server(db_path, secret, 18748) as url:
+            async with Database(url) as relay:
+                assert await relay.needs_admin_bootstrap() is False
+                admin_token = await relay.login("admin", "testpass1")
+                await relay.apps.put("wiki", "社内 Wiki")
+                await relay.apps.set_permissions("wiki", [Permission("wiki/page.edit")])
+                team = await relay.groups.create("team")
+                await relay.groups.add_user(team.id, bob.id)
+                await relay.groups.grant(team.id, "wiki/page.edit")
+                assert await relay.groups.set_role(team.id, bob.id, "manager") is True
+
+                bob_token = await local.login("bob", "testpass1")
+                for db in (local, relay):
+                    assert await db.groups.role_of(team.id, bob.id) == "manager"
+                    assert await db.groups.permissions(team.id) == ["wiki/page.edit"]
+                    access = await db.resolve_access(bob_token)
+                    assert access.permissions == ["wiki/page.edit"]
+                    assert access.can("wiki/page.edit")
+                    assert not access.can("wiki/page.view")
+                    assert access.is_admin is False
+                    assert access.user_id == bob.id
+                    assert (await db.resolve_access(admin_token)).is_admin is True
+                    assert await db.resolve_access("not-a-jwt") is None
+                    assert await db.resolve_access(None) is None
+
+                # 権限不足は False ではなく例外になる。
+                with pytest.raises(RuntimeError, match="403"):
+                    await relay.groups.grant(
+                        team.id, user_permission.PERM_ADMIN, token=bob_token
+                    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow, port", [(False, 18749), (True, 18750)])
+async def test_allow_registration(db_paths, allow, port):
+    """認証なしの登録は既定で拒否され、allow_registration で受け付ける。"""
+    db_path, secret = db_paths
+    async with Database(db_path, secret=secret) as local:
+        await local.users.create("admin", "testpass1")
+        async with running_server(db_path, secret, port, allow_registration=allow) as url:
+            async with Database(url) as relay:
+                if allow:
+                    created = await relay.users.create("bob", "testpass1")
+                    assert created.username == "bob"
+                else:
+                    with pytest.raises(RuntimeError):
+                        await relay.users.create("bob", "testpass1")
+
+
+def _create_admin(db_path, username, password):
+    return subprocess.run(
+        [sys.executable, "-m", "user_permission", "create-admin"]
+        + ["--database", db_path, "--username", username],
+        input=password,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_cli_create_admin(db_paths):
+    db_path, secret = db_paths
+
+    weak = _create_admin(db_path, "root", "short\n")
+    assert weak.returncode == 1
+    assert "weak password" in weak.stderr
+    assert "Traceback" not in weak.stderr
+
+    assert _create_admin(db_path, "root", "testpass1\n").returncode == 0
+    again = _create_admin(db_path, "root2", "testpass1\n")
+    assert again.returncode == 1
+    assert "already exists" in again.stderr
+
+    async def check():
+        async with Database(db_path, secret=secret) as db:
+            token = await db.login("root", "testpass1")
+            assert (await db.resolve_access(token)).is_admin is True
+
+    asyncio.run(check())
